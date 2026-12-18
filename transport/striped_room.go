@@ -35,6 +35,7 @@ type StripedRoomTransport struct {
 func NewStripedRoomTransport(inner Transport) *StripedRoomTransport {
 	st := NewStripedTransport([]Transport{inner})
 	st.ackEvery = roomAckInterval
+	st.snd.ackEvery = roomAckInterval
 	st.snd.pieceBytes = maxRoomPieceBytes
 	st.snd.noOrderLoss = true
 	st.SetHealthDeadline(roomHealthDeadline)

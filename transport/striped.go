@@ -308,6 +308,7 @@ func NewStripedTransportAuto(lanes []Transport, src LaneSource, maxLanes int, au
 	s := &StripedTransport{lanes: lanes, readyAt: make([]time.Time, len(lanes)), src: src,
 		maxLanes: maxLanes, scale: autoscale, ackEvery: ackInterval, done: make(chan struct{})}
 	s.snd.init()
+	s.snd.ackEvery = s.ackEvery
 	s.ro = newReorderBuffer(s.deliverPiece)
 	if src != nil {
 		src.SetGrowHook(func() { go s.addLane("peer lane appeared") })
@@ -437,7 +438,10 @@ func (s *StripedTransport) Start() error {
 }
 
 func (s *StripedTransport) Stop() error {
-	s.stopOnce.Do(func() { close(s.done) })
+	s.stopOnce.Do(func() {
+		close(s.done)
+		s.ro.stop()
+	})
 	var wg sync.WaitGroup
 	lanes, _ := s.snapshotLanes()
 	for _, l := range lanes {
@@ -1006,8 +1010,9 @@ type sender struct {
 	// refuses writes should cost retransmissions first, new data second.
 	rtxScale float64
 
-	pieceBytes  int  // max payload bytes per piece (defaults to stripePieceBytes)
-	noOrderLoss bool // when true, disable single-lane FIFO out-of-order loss inference
+	pieceBytes  int           // max payload bytes per piece (defaults to stripePieceBytes)
+	ackEvery    time.Duration // receiver ack interval used in rto() (defaults to ackInterval)
+	noOrderLoss bool          // when true, disable single-lane FIFO out-of-order loss inference
 }
 
 type queuedFrame struct {
@@ -1403,13 +1408,13 @@ func (q *sender) onAck(b []byte, now time.Time) bool {
 		}
 	}
 	if sample > 0 {
-		q.rttSample(sample)
+		q.rttSample(sample, now)
 	}
 	return q.detectLocked(now)
 }
 
-func (q *sender) rttSample(d time.Duration) {
-	if now := time.Now(); q.minRTT == 0 || d < q.minRTT || now.Sub(q.minRTTAt) > 10*time.Second {
+func (q *sender) rttSample(d time.Duration, now time.Time) {
+	if q.minRTT == 0 || d < q.minRTT || now.Sub(q.minRTTAt) > 10*time.Second {
 		q.minRTT, q.minRTTAt = d, now
 	}
 	if q.srtt == 0 {
@@ -1430,7 +1435,11 @@ func (q *sender) rto() time.Duration {
 	if q.srtt == 0 {
 		return 500 * time.Millisecond
 	}
-	r := q.srtt + 4*q.rttvar + 2*ackInterval
+	every := q.ackEvery
+	if every <= 0 {
+		every = ackInterval
+	}
+	r := q.srtt + 4*q.rttvar + 2*every
 	if r < 50*time.Millisecond {
 		r = 50 * time.Millisecond
 	}
@@ -1648,15 +1657,17 @@ func (q *sender) snapshot() senderStats {
 // seq; a hole is given up on once the frame right after it has waited longer
 // than holeDeadline. It also keeps what the ack reports.
 type reorderBuffer struct {
-	mu      sync.Mutex
-	started bool
-	next    uint32
-	hi      uint32 // highest seq seen
-	gen     uint64 // bumped by every new piece
-	ring    []reorderSlot
-	count   int
-	out     chan reorderOut
-	gapNext bool
+	mu       sync.Mutex
+	started  bool
+	next     uint32
+	hi       uint32 // highest seq seen
+	gen      uint64 // bumped by every new piece
+	ring     []reorderSlot
+	count    int
+	out      chan reorderOut
+	done     chan struct{}
+	stopOnce sync.Once
+	gapNext  bool
 
 	delivered, skipped, late uint64
 	gaps                     [8]uint64 // runs of seqs jumped over on arrival: 1, 2-3, 4-7, ... 128+
@@ -1678,13 +1689,26 @@ type reorderOut struct {
 }
 
 func newReorderBuffer(deliver func([]byte, bool)) *reorderBuffer {
-	r := &reorderBuffer{ring: make([]reorderSlot, reorderWindow), out: make(chan reorderOut, 8192)}
+	r := &reorderBuffer{
+		ring: make([]reorderSlot, reorderWindow),
+		out:  make(chan reorderOut, 8192),
+		done: make(chan struct{}),
+	}
 	go func() {
-		for o := range r.out {
-			deliver(o.b, o.gap)
+		for {
+			select {
+			case <-r.done:
+				return
+			case o := <-r.out:
+				deliver(o.b, o.gap)
+			}
 		}
 	}()
 	return r
+}
+
+func (r *reorderBuffer) stop() {
+	r.stopOnce.Do(func() { close(r.done) })
 }
 
 func seqBefore(a, b uint32) bool { return int32(a-b) < 0 }
@@ -1762,7 +1786,11 @@ func (r *reorderBuffer) drainLocked() {
 		r.count--
 		r.next++
 		r.delivered++
-		r.out <- reorderOut{b: b, gap: r.gapNext}
+		select {
+		case r.out <- reorderOut{b: b, gap: r.gapNext}:
+		case <-r.done:
+			return
+		}
 		r.gapNext = false
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	godebug "runtime/debug"
 	"strconv"
 	"strings"
@@ -142,9 +143,6 @@ func main() {
 	} else if envKey := os.Getenv("OPENFLUX_KEY"); envKey != "" {
 		secret = strings.TrimSpace(envKey)
 	}
-	if envCodec := os.Getenv("OPENFLUX_CODEC"); envCodec != "" && *codec == "legacy" {
-		*codec = envCodec
-	}
 
 	log.Printf("=== Universal Bypass Tool ===")
 	if *exitNode {
@@ -229,6 +227,12 @@ func main() {
 		// It joins a board as a guest with the hash from the share link
 		// (https://boards.yandex.ru/whiteboard/?hash=...) and speaks the same
 		// batched codec as every other carrier.
+		if secret == "" {
+			// The board decodes every object value and refuses one carrying a
+			// visible IP packet (securityCode NETWORK_TRANSPORT), so a keyless
+			// boards session joins as a guest and carries nothing.
+			log.Fatalf("boards transport requires an encryption key (--encryption-key, --encryption-key-file, or OPENFLUX_KEY): the board refuses unencrypted IP packets (NETWORK_TRANSPORT)")
+		}
 		var err error
 		globalDocUrl, err = readRequiredOption(globalDocUrl, *urlFile, "board URL")
 		if err != nil {
@@ -284,25 +288,27 @@ func main() {
 				log.Printf("[WARN] Cookie file %s: %v (continuing without cookies)", cookiePath, err)
 			} else {
 				log.Printf("[INFO] Cookies loaded successfully from %s", cookiePath)
-			}
-			// Keep the file in step with the live session. Carriers that rotate
-			// their session cookies (Volga does it on nearly every request) turn
-			// a restart into a dead login otherwise: the process runs for hours
-			// on an in-memory jar that the file never learns about, and the next
-			// start re-reads the stale one and exits with "login required".
-			// Exit @5 was lost exactly that way on 2026-11-07.
-			if cs, ok := inner.(interface{ SaveCookieFile(string) error }); ok {
-				go func() {
-					tick := time.NewTicker(2 * time.Minute)
-					defer tick.Stop()
-					for range tick.C {
-						if err := cs.SaveCookieFile(cookiePath); err != nil {
-							utils.Debugf("[COOKIES] cannot refresh %s: %v", cookiePath, err)
-							continue
-						}
-						utils.Debugf("[COOKIES] refreshed %s from the live session", cookiePath)
+				// Keep the file in step with the live session. Carriers that rotate
+				// their session cookies (Volga does it on nearly every request) turn
+				// a restart into a dead login otherwise: the process runs for hours
+				// on an in-memory jar that the file never learns about, and the next
+				// start re-reads the stale one and exits with "login required".
+				// Exit @5 was lost exactly that way on 2026-11-07.
+				if cs, ok := inner.(interface{ SaveCookieFile(string) error }); ok {
+					if info, statErr := os.Stat(cookiePath); statErr == nil && info.Mode().IsRegular() {
+						go func() {
+							tick := time.NewTicker(2 * time.Minute)
+							defer tick.Stop()
+							for range tick.C {
+								if err := cs.SaveCookieFile(cookiePath); err != nil {
+									utils.Debugf("[COOKIES] cannot refresh %s: %v", cookiePath, err)
+									continue
+								}
+								utils.Debugf("[COOKIES] refreshed %s from the live session", cookiePath)
+							}
+						}()
 					}
-				}()
+				}
 			}
 		} else if cookieRaw != "" {
 			// String-cookie transports (avito/telemost/bitrix24) already got
@@ -468,7 +474,32 @@ func persistRoomURLToEnv(roomURL string) {
 	if !strings.HasSuffix(out, "\n") {
 		out += "\n"
 	}
-	if err := os.WriteFile(envFile, []byte(out), 0640); err != nil {
+	dir := filepath.Dir(envFile)
+	tmp, err := os.CreateTemp(dir, ".env-*.tmp")
+	if err != nil {
+		log.Printf("[WARN] Failed to persist OLCRTC_ROOM_ID to %s: %v", envFile, err)
+		return
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.WriteString(out); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		log.Printf("[WARN] Failed to persist OLCRTC_ROOM_ID to %s: %v", envFile, err)
+		return
+	}
+	if err := tmp.Chmod(0640); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		log.Printf("[WARN] Failed to persist OLCRTC_ROOM_ID to %s: %v", envFile, err)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		log.Printf("[WARN] Failed to persist OLCRTC_ROOM_ID to %s: %v", envFile, err)
+		return
+	}
+	if err := os.Rename(tmpName, envFile); err != nil {
+		_ = os.Remove(tmpName)
 		log.Printf("[WARN] Failed to persist OLCRTC_ROOM_ID to %s: %v", envFile, err)
 		return
 	}

@@ -79,8 +79,9 @@ func loadYandexCookies(path string, jar http.CookieJar) error {
 		if err != nil {
 			expires = 0
 		}
-		_ = now
-		_ = expires
+		if expires > 0 && expires < now {
+			continue
+		}
 		name := strings.TrimSpace(fields[5])
 		val := strings.TrimSpace(fields[6])
 		if name == "" {
